@@ -59,7 +59,7 @@ chmod 775 .config
 # 设置变量
 useVersionInfo=$(git show -s --date=short --format="编译前的最后一次[➦主源码](https://github.com/coolsnowwolf/lede)更新记录:<br/>更新人: %an<br/>更新时间: %cd<br/>更新内容: %s<br/>哈希值: %H")
 echo "Info=$useVersionInfo" >> $GITHUB_ENV
-echo "DATE=$(date +%Y年%m月%d日%H时)" >> $GITHUB_ENV
+echo "DATE=$(TZ=Asia/Shanghai date +%Y年%m月%d日%H时)" >> $GITHUB_ENV
 if [ "$FIRENAME" = "jx64" ];then
   echo "FIRENAME2=x64精简版" >> $GITHUB_ENV
   echo "FIRENAME3=5jx64" >> $GITHUB_ENV
