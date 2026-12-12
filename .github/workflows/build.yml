@@ -36,8 +36,21 @@ jobs:
 
   skip-notice:
     needs: prep
-    if: >-
-      needs.prep.outputs.build == 'false'
+    if: needs.prep.outputs.build == 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 推送通知
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: 源码无更新，暂停编译
+          title: ${{ inputs.firmename }} 跳过编译
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
+
 
   # ------------------------------------------------------------------ 编译
   build:
