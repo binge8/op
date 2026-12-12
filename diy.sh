@@ -93,7 +93,7 @@ fi
 
 # x86首页显示编译时间
 if [ "$FIRENAME1" = "x64" ];then
-  sed -i 's/LEDE/Bin AutoBuild '"$(date +%y.%m.%d)"' @ OpenWrt/g' package/lean/default-settings/files/zzz-default-settings
+  sed -i 's/LEDE/Bin AutoBuild '"$(TZ=Asia/Shanghai date +%y.%m.%d)"' @ OpenWrt/g' package/lean/default-settings/files/zzz-default-settings
 fi
 
 # 修改默认IP
