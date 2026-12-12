@@ -1,0 +1,35 @@
+name: larmv8
+
+# armv8 懒人版。ccache 由 warm 写入，变体一律只读
+# 触发：① 外部关键词 larmv8；② 同架构预热（warm-armv8）成功后自动跟随
+on:
+  repository_dispatch:
+    types: [larmv8]
+  workflow_run:
+    workflows: [warm-armv8]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '源码无变化也强制编译'
+        required: false
+        type: boolean
+        default: false
+
+# 同一变体不并发，避免两次发布抢同一个 tag
+concurrency:
+  group: firmware-larmv8
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 同架构预热挂了就不开编：那时缓存没存下来，开了也只能冷编译
+    if: >-
+      github.event_name != 'workflow_run'
+      || github.event.workflow_run.conclusion == 'success'
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      firmename: larmv8
+      tag: 2larmv8
+      force: ${{ inputs.force || false }}

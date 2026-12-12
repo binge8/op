@@ -1,0 +1,91 @@
+# 源码变化判定：算 7 个仓库的短 SHA，用 actions/cache 记账。
+#   命中 = 这组源码该变体已经编成过 → 跳过；未命中 = 新源码 → 编译
+# 只读不写；写入在编译并发布成功之后（build.yml / warm.yml 末尾），失败的那天下一轮会重试。
+name: prep
+
+on:
+  workflow_call:
+    inputs:
+      # 记账用的名字（一般传变体名），避免不同变体共用一份记录
+      key:
+        required: true
+        type: string
+      force:
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      build:
+        value: ${{ jobs.prep.outputs.build }}
+      hash:
+        value: ${{ jobs.prep.outputs.hash }}
+
+jobs:
+  prep:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      hash: ${{ steps.h.outputs.hash }}
+    steps:
+      - name: 取 config 分支（仓库列表）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 计算源码 Hash
+        id: h
+        run: |
+          set -o pipefail
+          IDS=()
+          while IFS= read -r entry || [ -n "$entry" ]; do
+            entry="${entry//[[:space:]]/}"
+            [ -z "$entry" ] && continue
+            case "$entry" in \#*) continue ;; esac
+
+            REPO_PATH="${entry%%:*}"
+            BRANCH="${entry#*:}"
+            if [ -z "$REPO_PATH" ] || [ -z "$BRANCH" ] || [ "$REPO_PATH" = "$entry" ]; then
+              echo "::warning::无效的仓库条目 '$entry'，应为 user/repo:branch"
+              continue
+            fi
+
+            SHA=$(git ls-remote --heads "https://github.com/${REPO_PATH}.git" "$BRANCH" 2>/dev/null | cut -c1-4)
+            if [ -z "$SHA" ]; then
+              echo "::warning::$REPO_PATH 取 Hash 失败，跳过"
+              continue
+            fi
+            IDS+=("$SHA")
+          done < _cfg/repo-list
+
+          HASH=$(IFS='+'; echo "${IDS[*]:-}")
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "本次源码 Hash: ${HASH:-空}"
+
+      # 命中表示这组源码该变体已经编成过；key 里带变体名，四个变体各记一份。
+      # 只用 restore，不在这里写记录——记录由编译成功后那一步写，失败的源码下一轮还会重试。
+      - name: 读取上次记录
+        id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .src-marker
+          key: src-${{ inputs.key }}-${{ steps.h.outputs.hash }}
+
+      - name: 判定是否编译
+        id: gate
+        run: |
+          set -euo pipefail
+          if [ -z "${{ steps.h.outputs.hash }}" ]; then
+            # 取不到任何仓库的 Hash，说明网络或仓库名有问题：照编，但这一轮不记账
+            echo "::warning::源码 Hash 为空，本轮照常编译但不写记录"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.force }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "强制编译（不看记录）"
+          elif [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "源码无变化（记录里已有 ${{ steps.h.outputs.hash }}），跳过"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "开始编译（新源码 ${{ steps.h.outputs.hash }}）"
+          fi
