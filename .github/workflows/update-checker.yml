@@ -1,0 +1,101 @@
+name: Update-Check
+
+on:
+  workflow_dispatch: # 允许手动触发
+  repository_dispatch:
+    types: Update-Check
+  #schedule:
+    #- cron: '0 0 * * *' # 每天 UTC 时间 00:00 自动运行
+
+jobs:
+  Update-Check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout（config：仓库列表）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 获取Hash（git ls-remote，不克隆源码、不吃 API 限额）
+        id: getHash
+        run: |
+          set -uo pipefail
+          LIST_FILE="_cfg/scripts/repo-list"
+          if [ ! -s "$LIST_FILE" ]; then
+            echo "❌ 未找到仓库列表 $LIST_FILE" >&2
+            exit 1
+          fi
+
+          COMMIT_IDS=()
+          while IFS= read -r entry; do
+            entry="${entry//[[:space:]]/}"
+            [ -z "$entry" ] && continue
+            case "$entry" in \#*) continue ;; esac
+
+            REPO_PATH="${entry%%:*}"
+            BRANCH="${entry#*:}"
+            if [ -z "$REPO_PATH" ] || [ -z "$BRANCH" ] || [ "$REPO_PATH" = "$entry" ]; then
+              echo "✗ 错误: 无效的仓库格式 '$entry'，应为 user/repo:branch" >&2
+              continue
+            fi
+
+            echo "正在处理: $REPO_PATH ($BRANCH 分支)"
+            FULL_SHA=$(git ls-remote --heads "https://github.com/${REPO_PATH}.git" "$BRANCH" 2>/dev/null | cut -f1)
+            if [ -z "$FULL_SHA" ]; then
+              echo "✗ 警告: $REPO_PATH 提交信息获取失败，跳过该条目" >&2
+              continue
+            fi
+            SHORT_SHA=${FULL_SHA:0:4}
+            COMMIT_IDS+=("$SHORT_SHA")
+            echo "✓ 成功获取: $SHORT_SHA（完整 SHA ${FULL_SHA}）"
+          done < "$LIST_FILE"
+
+          echo "commitHash=$(IFS='+'; echo "${COMMIT_IDS[*]}")" >> "$GITHUB_OUTPUT"
+
+      - name: 比较Hash
+        id: cacheHash
+        uses: actions/cache@v5
+        with:
+          path: .commitHash
+          key: HEAD-${{ steps.getHash.outputs.commitHash }}
+
+      - name: 更新Hash，设置通知变量
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          if [ "${{ steps.cacheHash.outputs.cache-hit }}" = "true" ]; then
+            echo "STATUS=✅ 源码无更新 | 暂停缓存" >> "$GITHUB_ENV"
+          else
+            if [ -n "${{ steps.getHash.outputs.commitHash }}" ]; then
+              echo "STATUS=✅ 源码有更新 | 开始缓存" >> "$GITHUB_ENV"
+              curl -fsSL -X POST "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
+                -H "Authorization: token ${{ secrets.RELEASES_TOKEN }}" \
+                --data '{"event_type": "Toolchain"}' \
+                || echo "::warning::派发 Toolchain 失败"
+              printf '%s\n' "${{ steps.getHash.outputs.commitHash }}" > .commitHash
+            else
+              echo "STATUS=❌ 源码更新检测失败" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: 删除运行记录
+        if: ${{ always() }}
+        uses: Mattraks/delete-workflow-runs@v2.1.1
+        with:
+          token: ${{ secrets.RELEASES_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 5
+          keep_minimum_runs: 3
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
