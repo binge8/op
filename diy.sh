@@ -51,6 +51,8 @@ sudo mkdir -p -m 777 /mnt/openwrt/build_dir && ln -sf /mnt/openwrt/build_dir bui
 
 # 删除重复软件包
 rm -rf feeds/luci/applications/luci-app-passwall feeds/luci/applications/luci-app-passwall2 feeds/luci/applications/luci-app-dockerman
+rm -f feeds/luci/applications/luci-app-airplay2/root/etc/config/shairport-sync \
+      feeds/luci/applications/luci-app-airplay2/root/etc/init.d/shairport-sync
 
 # 组装配置文件：基础配置 + j/l 片段
 { cat "$DIY_DIR/config/$FIRENAME1"; echo; cat "$DIY_DIR/config/${FIRENAME::1}g"; } > .config
