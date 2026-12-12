@@ -1,0 +1,7 @@
+coolsnowwolf/lede:master
+coolsnowwolf/packages:master
+coolsnowwolf/luci:openwrt-23.05
+coolsnowwolf/routing:main
+coolsnowwolf/telephony:master
+Openwrt-Passwall/openwrt-passwall:main
+Openwrt-Passwall/openwrt-passwall-packages:main
