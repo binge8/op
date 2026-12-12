@@ -1,35 +1,16 @@
 name: jx64
 
-# x64 精简版。ccache 由 warm 写入，变体一律只读
-# 触发：① 外部关键词 jx64；② 同架构预热（warm-x64）成功后自动跟随
 on:
   repository_dispatch:
     types: [jx64]
-  workflow_run:
-    workflows: [warm-x64]
-    types: [completed]
   workflow_dispatch:
-    inputs:
-      force:
-        description: '源码无变化也强制编译'
-        required: false
-        type: boolean
-        default: false
-
-# 同一变体不并发，避免两次发布抢同一个 tag
-concurrency:
-  group: firmware-jx64
-  cancel-in-progress: true
 
 jobs:
   build:
-    # 同架构预热挂了就不开编：那时缓存没存下来，开了也只能冷编译
-    if: >-
-      github.event_name != 'workflow_run'
-      || github.event.workflow_run.conclusion == 'success'
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/main.yml
     secrets: inherit
     with:
-      firmename: jx64
-      tag: 5jx64
-      force: ${{ inputs.force || false }}
+      FIRENAME: jx64
+      REPO_URL: https://github.com/coolsnowwolf/lede
+      REPO_BRANCH: master
+      UPLOAD_RELEASE: true
