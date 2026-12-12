@@ -34,6 +34,11 @@ jobs:
       key: ${{ inputs.firmename }}
       force: ${{ inputs.force }}
 
+  skip-notice:
+    needs: prep
+    if: >-
+      needs.prep.outputs.build == 'false'
+
   # ------------------------------------------------------------------ 编译
   build:
     needs: prep
