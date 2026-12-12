@@ -1,0 +1,245 @@
+# 公用编译核心：被 jx64/lx64/jarmv8/larmv8 四个工作流以 workflow_call 调用
+name: main
+
+on:
+  workflow_call:
+    inputs:
+      FIRENAME:
+        required: true
+        type: string
+      REPO_URL:
+        required: true
+        type: string
+      REPO_BRANCH:
+        required: true
+        type: string
+      UPLOAD_RELEASE:
+        required: false
+        type: boolean
+        default: true
+
+env:
+  FIRENAME: ${{ inputs.FIRENAME }}
+  # 由固件名推导架构：jarmv8/larmv8 -> armv8，其余（jx64/lx64）-> x64
+  FIRENAME1: ${{ endsWith(inputs.FIRENAME, 'armv8') && 'armv8' || 'x64' }}
+  REPO_URL: ${{ inputs.REPO_URL }}
+  REPO_BRANCH: ${{ inputs.REPO_BRANCH }}
+  UPLOAD_RELEASE: ${{ inputs.UPLOAD_RELEASE }}
+  FORCE_UNSAFE_CONFIGURE: 1
+
+concurrency:
+  group: firmware-${{ inputs.FIRENAME }}
+  cancel-in-progress: true
+
+jobs:
+  builds:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout（master：工作流与脚本）
+        uses: actions/checkout@v5
+
+      - name: Checkout（config：diy.sh 与 .config 片段）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 检查服务器配置
+        run: |
+          echo "已知CPU型号（降序）：9V74,7763,8370C,8272CL,8171M,E5系列"
+          echo "--------------------------CPU信息--------------------------"
+          echo "系统架构: $(uname -m)"
+          echo "CPU物理数量: $(grep 'physical id' /proc/cpuinfo | sort -u | wc -l)"
+          echo "CPU核心及版本信息: $(grep 'model name' /proc/cpuinfo | cut -f2 -d: | uniq -c)"
+          echo "CPU总线程数: $(nproc)"
+          echo "--------------------------内存信息--------------------------"
+          free -h
+          echo "--------------------------硬盘信息--------------------------"
+          df -hT
+
+      - name: 清理系统
+        uses: jlumbroso/free-disk-space@v2
+        with:
+          preinstalled-runtimes: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: 增加 8G swap
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192 status=none
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null
+          sudo swapon /mnt/swapfile
+          sudo sysctl -w vm.swappiness=10
+          echo "--------------------------虚拟内存--------------------------"
+          free -h
+
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386 || true
+          sudo apt-get update -qq
+          # shellcheck disable=SC2046
+          sudo apt-get install -y $(tr '\n' ' ' < scripts/apt)
+
+      - name: 拉取源码并注入 diy 配置
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+          # diy.sh 与 .config 片段放在 config 分支的 scripts/diy/，不再从 CDN 下载
+          cp -r _cfg/scripts/diy openwrt/.diy
+
+      - name: ccache 缓存
+        id: cache
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          skip_saving: 'true'
+          ccache: 'true'
+          mixkey: '${{ env.FIRENAME1 }}'
+          prefix: '${{ github.workspace }}/openwrt'
+
+      # diy.sh 会把 openwrt/dl、openwrt/feeds 软链到 /mnt/openwrt 下，
+      # 所以这里直接缓存真实目录 /mnt/openwrt/*；restore 发生在 diy.sh 之前，顺序成立。
+      - name: 预建 /mnt 目录（供缓存还原，/mnt 属 root 需 sudo）
+        run: sudo mkdir -p -m 777 /mnt/openwrt/dl /mnt/openwrt/feeds
+
+      - name: dl/feeds 缓存
+        uses: actions/cache@v5
+        with:
+          path: |
+            /mnt/openwrt/dl
+            /mnt/openwrt/feeds
+          key: ${{ env.FIRENAME1 }}-dl-feeds-${{ hashFiles('openwrt/feeds.conf.default') }}
+          restore-keys: |
+            ${{ env.FIRENAME1 }}-dl-feeds-
+
+      - name: 计算并行度
+        run: echo "JOBS=$(( $(nproc) + 2 ))" >> "$GITHUB_ENV"
+
+      - name: 自定义配置
+        run: |
+          set -eo pipefail
+          cd openwrt
+          # diy.sh 需要 FIRENAME / FIRENAME1，并负责写入 DATE / FIRENAME2 / FIRENAME3 / Info
+          . ./.diy/diy.sh
+
+      - name: 下载 dl 依赖包
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make defconfig
+          make download -j"$JOBS"
+          # dl 在 diy.sh 里是指向 /mnt/openwrt/dl 的软链：
+          # 原来的 `find dl` 只 stat 到软链本身（不向下遍历），会把软链删掉、且永远清不到小文件。
+          # 写成 dl/ 才会跟随软链，只删 1KB 以下的残留文件。
+          find dl/ -type f -size -1024c -exec rm -f {} +
+
+      - name: 编译固件
+        id: compile
+        run: |
+          set -euo pipefail
+          echo "CPU 真实线程数 $(nproc)，使用 $JOBS thread 编译"
+          cd openwrt
+          make -j"$JOBS" || make -j1 V=s
+
+      - name: 清理中间产物并检查剩余空间
+        if: ${{ always() }}
+        run: |
+          echo "--------------------------硬盘信息--------------------------"
+          df -hT
+          rm -rf openwrt/build_dir openwrt/staging_dir openwrt/tmp openwrt/package
+
+      - name: 计算打包版本号
+        if: ${{ env.FIRENAME1 == 'armv8' }}
+        run: echo "OPENWRT_VER=R$(date +%y.%m.%d)" >> "$GITHUB_ENV"
+
+      - name: armv8 打包镜像
+        if: ${{ steps.compile.outcome == 'success' && env.FIRENAME1 == 'armv8' }}
+        uses: unifreq/openwrt_packit@master
+        env:
+          OPENWRT_ARMVIRT: openwrt/bin/targets/*/*/*.tar.gz
+          KERNEL_REPO_URL: ophub/kernel
+          WHOAMI: Bin
+          DISTRIB_DESCRIPTION: OP
+
+      - name: 整理编译文件
+        if: ${{ steps.compile.outcome == 'success' }}
+        id: organize
+        run: |
+          set -euo pipefail
+          if [ "$FIRENAME1" = "x64" ]; then
+            rm -rf openwrt/bin/targets/*/*/packages
+            echo "PACKAGED_OUTPUTPATH=openwrt/bin/targets/*/*" >> "$GITHUB_ENV"
+          elif [ "$FIRENAME1" = "armv8" ] && [ "${PACKAGED_STATUS:-}" = "success" ]; then
+            cp openwrt/bin/targets/*/*/config.buildinfo "$PACKAGED_OUTPUTPATH"/
+          fi
+
+      - name: 发布 release
+        if: ${{ env.UPLOAD_RELEASE == 'true' && steps.organize.outcome == 'success' }}
+        id: release-action
+        uses: ncipollo/release-action@v1
+        with:
+          name: ${{ env.DATE }} 🚀 ${{ env.FIRENAME2 }} | 自动编译
+          allowUpdates: true
+          removeArtifacts: true
+          tag: ${{ env.FIRENAME3 }}
+          commit: master
+          token: ${{ secrets.RELEASES_TOKEN }}
+          body: |
+            ${{ env.Info }}
+          artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
+
+      - name: 设置通知变量
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          if [ "${{ steps.compile.outcome }}" != "success" ]; then
+            STATUS1="❌ | 编译失败"
+          else
+            STATUS1="✅ | 编译成功"
+          fi
+
+          if [ "$FIRENAME1" = "armv8" ]; then
+            if [ "${PACKAGED_STATUS:-}" = "success" ]; then STATUS2="✅ | 打包成功"; else STATUS2="❌ | 打包失败"; fi
+          else
+            STATUS2="✅ | 无需打包"
+          fi
+
+          if [ "${{ steps.release-action.outcome }}" = "success" ]; then
+            STATUS3="✅ | 上传成功"
+          elif [ "$UPLOAD_RELEASE" != "true" ]; then
+            STATUS3="➖ | 未开启上传"
+          else
+            STATUS3="❌ | 上传失败"
+          fi
+
+          {
+            echo "STATUS<<EOF_STATUS"
+            echo "$STATUS1"
+            echo "---"
+            echo "$STATUS2"
+            echo "---"
+            echo "$STATUS3"
+            echo "EOF_STATUS"
+          } >> "$GITHUB_ENV"
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          title: ${{ env.FIRENAME2 }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
