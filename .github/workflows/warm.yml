@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
-          echo "JOBS=$(( $(nproc) + 2 ))" >> "$GITHUB_ENV"
+          echo "JOBS=$(( $(nproc) + 1 ))" >> "$GITHUB_ENV"
 
       - name: ccache 缓存
         id: cache
@@ -75,7 +75,7 @@ jobs:
         if: ${{ steps.cache.outputs.hit != '1' }}
         run: |
           set -euo pipefail
-          echo "CPU $(nproc) thread，使用 $JOBS thread 编译"
+          echo "CPU $(nproc) 线程 ，使用 $JOBS 线程编译"
           cd openwrt
           # 工具链不需要全量 package 源码包，省掉 make download
           make tools/compile -j"$JOBS" || make tools/compile -j1 V=s
