@@ -1,0 +1,135 @@
+name: Toolchain
+
+on:
+  repository_dispatch:
+    types: Toolchain
+  workflow_dispatch:
+  #schedule:
+  #  - cron: 00 13 * * *
+
+env:
+  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_BRANCH: master
+  FORCE_UNSAFE_CONFIGURE: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        PLATFORM: [x64, armv8]
+    steps:
+      - name: 签出
+        uses: actions/checkout@v5
+
+      - name: 清理系统
+        uses: jlumbroso/free-disk-space@v2
+        with:
+          preinstalled-runtimes: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Add extra swap
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192 status=none
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null
+          sudo swapon /mnt/swapfile
+          sudo sysctl -w vm.swappiness=10
+          free -h
+
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386 || true
+          sudo apt-get update -qq
+          # shellcheck disable=SC2046
+          sudo apt-get install -y $(tr '\n' ' ' < scripts/apt)
+
+      - name: 拉取源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+
+      - name: ccache 缓存
+        id: cache
+        env:
+          PLATFORM: ${{ matrix.PLATFORM }}
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          ccache: 'true'
+          mixkey: '${{ env.PLATFORM }}'
+          prefix: '${{ github.workspace }}/openwrt'
+
+      - name: 计算并行度
+        run: |
+          THREADS=$(nproc)
+          echo "JOBS=$(( THREADS + 2 ))" >> "$GITHUB_ENV"
+
+      - name: 更新 Feeds
+        if: ${{ steps.cache.outputs.hit != '1' }}
+        env:
+          PLATFORM: ${{ matrix.PLATFORM }}
+        run: |
+          set -euo pipefail
+          cp -p "scripts/$PLATFORM" openwrt/.config
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # 留在 feeds 里会在后面扫依赖时刷“缺失依赖”警告，保持原样删除
+          rm -rf feeds/luci/applications/luci-app-passwall
+          make defconfig
+
+      - name: 编译工具链
+        if: ${{ steps.cache.outputs.hit != '1' }}
+        run: |
+          set -euo pipefail
+          echo "CPU 真实线程数 $(nproc)，使用 $JOBS thread 编译"
+          cd openwrt
+          # tools/toolchain 不需要全量 package 源码包，去掉 make download 可省十几分钟
+          make tools/compile -j"$JOBS" || make tools/compile -j1 V=s
+          make toolchain/compile -j"$JOBS" || make toolchain/compile -j1 V=s
+          echo "compile=success" >> "$GITHUB_ENV"
+
+      - name: 设置消息推送变量并派发固件构建
+        if: ${{ always() }}
+        env:
+          PLATFORM: ${{ matrix.PLATFORM }}
+        run: |
+          set -uo pipefail
+          if [ "${compile:-}" = "success" ] || [ "${{ steps.cache.outputs.hit }}" = "1" ]; then
+            if [ "${compile:-}" = "success" ]; then
+              echo "STATUS=✅ ${PLATFORM}缓存成功 | 开始编译" >> "$GITHUB_ENV"
+            else
+              echo "STATUS=✅ ${PLATFORM}缓存不变 | 开始编译" >> "$GITHUB_ENV"
+            fi
+            for p in j l; do
+              curl -fsSL -X POST "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
+                -H "Authorization: token ${{ secrets.RELEASES_TOKEN }}" \
+                --data "{\"event_type\": \"${p}${PLATFORM}\"}" \
+                || echo "::warning::派发 ${p}${PLATFORM} 失败"
+            done
+          else
+            echo "STATUS=❌ ${PLATFORM}缓存失败" >> "$GITHUB_ENV"
+          fi
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
