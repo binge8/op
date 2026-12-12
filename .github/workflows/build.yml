@@ -69,7 +69,7 @@ jobs:
           # config 分支根目录就是 diy.sh + config/ + repo-list，只把前两个放进 .diy
           mkdir -p openwrt/.diy
           cp -r _cfg/diy.sh _cfg/config openwrt/.diy/
-          echo "JOBS=$(( $(nproc) + 2 ))" >> "$GITHUB_ENV"
+          echo "JOBS=$(( $(nproc) + 1 ))" >> "$GITHUB_ENV"
 
       - name: ccache 缓存
         uses: stupidloud/cachewrtbuild@main
@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           cd openwrt
           make defconfig
-          make download -j"$JOBS"
+          make download -j16
           # dl 是软链，写 dl/ 才会跟随；原来写 find dl 会把软链本身删掉
           find dl/ -type f -size -1024c -exec rm -f {} +
 
@@ -125,7 +125,7 @@ jobs:
         id: compile
         run: |
           set -euo pipefail
-          echo "CPU 真实线程数 $(nproc)，使用 $JOBS thread 编译"
+          echo "CPU $(nproc) 线程 ，使用 $JOBS 线程编译"
           cd openwrt
           make -j"$JOBS" || make -j1 V=s
 
