@@ -1,6 +1,5 @@
 name: larmv8
 
-# 仅为「单架构触发」和「分架构徽章」而存在的瘦包装，实际编译在 main.yml
 on:
   repository_dispatch:
     types: [larmv8]
