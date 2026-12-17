@@ -1,0 +1,14 @@
+name: lx64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: ./.github/workflows/main.yml
+    secrets: inherit
+    with:
+      FIRENAME: lx64
+      REPO_URL: https://github.com/coolsnowwolf/lede
+      REPO_BRANCH: master
+      UPLOAD_RELEASE: true
