@@ -116,3 +116,40 @@ safe_sed 's/nas/services/g' feeds/luci/applications/luci-app-vsftpd/luasrc/contr
 safe_sed 's/NAS/Services/g' feeds/luci/applications/luci-app-vsftpd/luasrc/controller/vsftpd.lua
 safe_sed 's#"Control"#"Services"#g' package/openwrt-packages/luci-app-eqosplus/luasrc/controller/eqosplus.lua
 safe_sed 's#"control"#"services"#g' package/openwrt-packages/luci-app-eqosplus/luasrc/controller/eqosplus.lua
+
+# ===== armv8: 修复新内核 xor-neon(-arm64) 模块漏打包 =====
+# 现象：package/kernel/linux 打包报 “kmod-lib-xor is missing dependencies ... xor-neon-arm64.ko”。
+# 原因：lede 的 lib.mk 仅按旧名 xor-neon.ko 探测；新内核改名/迁移后探测落空，FILES 只剩 xor.ko。
+# 做法：编译前把 lib-xor 的 FILES 改为多路径通配，覆盖新旧命名与目录；幂等，失败仅告警不中断。
+if [ "${FIRENAME1:-}" = "armv8" ]; then
+  XOR_MK="package/kernel/linux/modules/lib.mk"
+  if [ -f "$XOR_MK" ] && ! grep -q "XOR_NEON_GLOB" "$XOR_MK"; then
+    if python3 - "$XOR_MK" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+if "XOR_NEON_GLOB" in s:
+    print("already patched")
+    sys.exit(0)
+new = r'''define KernelPackage/lib-xor
+  SUBMENU:=$(LIB_MENU)
+  TITLE:=XOR blocks algorithm support
+  HIDDEN:=1
+  KCONFIG:=CONFIG_XOR_BLOCKS
+  XOR_CORE_GLOB:=$(wildcard $(LINUX_DIR)/crypto/xor.ko $(LINUX_DIR)/lib/raid/xor/xor.ko)
+  XOR_NEON_GLOB:=$(wildcard $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon*.ko $(LINUX_DIR)/lib/raid/xor/xor-neon*.ko $(LINUX_DIR)/lib/raid/xor/$(LINUX_KARCH)/xor-neon*.ko)
+  FILES:=$(XOR_CORE_GLOB) $(XOR_NEON_GLOB)
+  AUTOLOAD:=$(call AutoProbe,xor)
+endef'''
+s2, n = re.subn(r"define KernelPackage/lib-xor\b.*?\nendef", new, s, count=1, flags=re.S)
+assert n == 1, f"lib-xor block match={n}"
+open(p, "w", encoding="utf-8").write(s2)
+print("xor-neon packaging patched")
+PY
+    then
+      echo "::notice::已修正 kmod-lib-xor 打包清单（xor-neon 通配）"
+    else
+      echo "::warning::kmod-lib-xor 补丁未应用（上游可能已调整），不中断编译"
+    fi
+  fi
+fi
