@@ -1,0 +1,68 @@
+name: Setup
+description: 检查服务器配置、清理磁盘空间、配置 8G swap、安装 OpenWrt 编译依赖
+
+inputs:
+  cleanup-disk:
+    description: 是否清理系统预装软件以释放磁盘空间
+    required: false
+    default: 'true'
+  setup-swap:
+    description: 是否配置 8G swap
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: 检查服务器配置
+      shell: bash
+      run: |
+        echo "已知CPU型号（降序）：6975P-C,6973P-C,9V74,7763,8573C系列"
+        echo "--------------------------CPU信息--------------------------"
+        echo "系统架构: $(uname -m)"
+        echo "CPU物理数量: $(grep 'physical id' /proc/cpuinfo | sort -u | wc -l)"
+        echo "CPU核心及版本信息: $(grep 'model name' /proc/cpuinfo | cut -f2 -d: | uniq -c)"
+        echo "CPU总线程数: $(nproc)"
+        echo "--------------------------内存信息--------------------------"
+        free -h
+        echo "--------------------------硬盘信息--------------------------"
+        df -hT
+
+    - name: 清理系统
+      if: inputs.cleanup-disk == 'true'
+      uses: jlumbroso/free-disk-space@v2
+      with:
+        preinstalled-runtimes: true
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        docker-images: true
+        swap-storage: true
+
+    - name: 增加 8G swap
+      if: inputs.setup-swap == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo mkdir -p /mnt
+        sudo swapoff /mnt/swapfile 2>/dev/null || true
+        sudo rm -f /mnt/swapfile
+        sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192 status=none
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile >/dev/null
+        sudo swapon /mnt/swapfile
+        sudo sysctl -w vm.swappiness=10
+        echo "--------------------------虚拟内存--------------------------"
+        free -h
+
+    - name: 安装编译依赖
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo dpkg --add-architecture i386 || true
+        sudo apt-get update -qq
+        # 依赖清单随 config 分支维护；调用本动作前需已将 config 检出到 _cfg
+        test -r _cfg/apt || { echo "::error::缺少 _cfg/apt（config 分支根目录的 apt 清单）"; exit 1; }
+        # shellcheck disable=SC2046
+        sudo apt-get install -y $(tr '\n' ' ' < _cfg/apt)

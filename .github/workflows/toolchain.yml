@@ -1,0 +1,440 @@
+name: Toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_toolchain:
+        description: "强制重新编译并覆盖刷新工具链缓存；同时令派发的四个变体 ccache 冷编译重建（变体工具链缓存命中仍复用、不回写）"
+        type: boolean
+        required: false
+        default: false
+      clean_toolchain:
+        description: "彻底清理 tools/toolchain 构建目录与已安装 staging 后从零重编并覆盖缓存（自动包含强制重编、缓存覆盖与变体 ccache 冷重建）"
+        type: boolean
+        required: false
+        default: false
+  #schedule:
+  #  - cron: '00 13 * * *'
+
+env:
+  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_BRANCH: master
+  FORCE_UNSAFE_CONFIGURE: 1
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      verdict: ${{ steps.gate.outputs.verdict }}
+      commitHash: ${{ steps.getHash.outputs.commitHash }}
+    steps:
+      - name: Checkout（config：仓库列表）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 获取Hash
+        id: getHash
+        run: |
+          set -uo pipefail
+          LIST_FILE="_cfg/repo-list"
+          if [ ! -s "$LIST_FILE" ]; then
+            echo "❌ 未找到仓库列表 $LIST_FILE" >&2
+            exit 1
+          fi
+
+          COMMIT_IDS=()
+          fetch_fail=0
+          while IFS= read -r entry; do
+            entry="${entry//[[:space:]]/}"
+            [ -z "$entry" ] && continue
+            case "$entry" in \#*) continue ;; esac
+
+            REPO_PATH="${entry%%:*}"
+            BRANCH="${entry#*:}"
+            if [ -z "$REPO_PATH" ] || [ -z "$BRANCH" ] || [ "$REPO_PATH" = "$entry" ]; then
+              echo "✗ 错误: 无效的仓库格式 '$entry'，应为 user/repo:branch" >&2
+              fetch_fail=1
+              continue
+            fi
+
+            echo "正在处理: $REPO_PATH ($BRANCH 分支)"
+            FULL_SHA=$(git ls-remote --heads "https://github.com/${REPO_PATH}.git" "$BRANCH" 2>/dev/null | cut -f1)
+            if [ -z "$FULL_SHA" ]; then
+              echo "✗ 警告: $REPO_PATH 提交信息获取失败" >&2
+              fetch_fail=1
+              continue
+            fi
+            SHORT_SHA=${FULL_SHA:0:4}
+            COMMIT_IDS+=("$SHORT_SHA")
+            echo "✓ 成功获取: $SHORT_SHA（完整 SHA ${FULL_SHA}）"
+          done < "$LIST_FILE"
+
+          echo "fetch_fail=$fetch_fail" >> "$GITHUB_OUTPUT"
+          echo "commitHash=$(IFS='+'; echo "${COMMIT_IDS[*]}")" >> "$GITHUB_OUTPUT"
+
+      - name: 比较Hash
+        id: cacheHash
+        # 哈希回写由 record 成功后统一 save。
+        uses: actions/cache/restore@v5
+        with:
+          path: .commitHash
+          key: HEAD-${{ steps.getHash.outputs.commitHash }}
+
+      - name: 条件判断
+        id: gate
+        if: ${{ always() }}
+        env:
+          FETCH_FAIL: ${{ steps.getHash.outputs.fetch_fail }}
+          CACHE_HIT: ${{ steps.cacheHash.outputs.cache-hit }}
+          COMMIT_HASH: ${{ steps.getHash.outputs.commitHash }}
+          FORCE_TOOLCHAIN: ${{ github.event.inputs.force_toolchain }}
+          CLEAN_TOOLCHAIN: ${{ github.event.inputs.clean_toolchain }}
+        run: |
+          set -uo pipefail
+          if [ "$FETCH_FAIL" = "1" ]; then
+            echo "verdict=fail" >> "$GITHUB_OUTPUT"
+            echo "STATUS=❌ 缓存检测失败，请检查" >> "$GITHUB_ENV"
+          elif [ "$CACHE_HIT" = "true" ]; then
+            echo "verdict=skip" >> "$GITHUB_OUTPUT"
+            if [ "${CLEAN_TOOLCHAIN:-false}" = "true" ]; then
+              echo "STATUS=🧹 源码无更新，已手动彻底清理并重编工具链" >> "$GITHUB_ENV"
+            elif [ "${FORCE_TOOLCHAIN:-false}" = "true" ]; then
+              echo "STATUS=🔧 源码无更新，已手动强制重编工具链" >> "$GITHUB_ENV"
+            else
+              echo "STATUS=✅ 源码无更新，暂停编译" >> "$GITHUB_ENV"
+            fi
+          elif [ -n "$COMMIT_HASH" ]; then
+            echo "verdict=build" >> "$GITHUB_OUTPUT"
+            echo "STATUS=✅ 源码有更新，检测工具链" >> "$GITHUB_ENV"
+          else
+            echo "verdict=fail" >> "$GITHUB_OUTPUT"
+            echo "STATUS=❌ 源码更新检测失败" >> "$GITHUB_ENV"
+          fi
+
+      - name: 删除运行记录
+        if: ${{ always() }}
+        uses: Mattraks/delete-workflow-runs@v2.1.0
+        with:
+          token: ${{ secrets.RELEASES_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 5
+          keep_minimum_runs: 3
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
+
+  build:
+    needs: check
+    # fail 不放行；skip 仅手动 force/clean；哈希仍由 record(verdict=build) 回写。
+    if: ${{ needs.check.outputs.verdict != 'fail' && (needs.check.outputs.verdict == 'build' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true') }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        PLATFORM: [x64, armv8]
+    steps:
+      - name: 签出（master：工作流与脚本）
+        uses: actions/checkout@v5
+
+      - name: 签出（config：基础 .config 片段）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 拉取源码并计算缓存指纹与并行度
+        id: source
+        env:
+          ARCH: ${{ matrix.PLATFORM }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 拉取源码与指纹 ====="
+          git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+          cd openwrt
+          case "$ARCH" in
+            x64) TARGET_DIR=x86 ;;
+            armv8) TARGET_DIR=armsr ;;
+            *) echo "::error::未知架构 $ARCH" >&2; exit 1 ;;
+          esac
+          PATCHVER=$(grep -E '^KERNEL_PATCHVER:=' "target/linux/$TARGET_DIR/Makefile" | cut -d= -f2)
+          SUFFIX=$(grep -E "^LINUX_VERSION-${PATCHVER}[[:space:]]*=" "include/kernel-${PATCHVER}" | cut -d= -f2 | tr -d '[:space:]')
+          {
+            echo "KERNEL_VER=${PATCHVER}${SUFFIX}"
+            echo "TL_HASH=$(git ls-files -z tools toolchain | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
+            echo "JOBS=$(( $(nproc) + 1 ))"
+          } >> "$GITHUB_ENV"
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 还原工具链缓存
+        id: toolchain-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          # key 仅随 tools/toolchain 源码与内核版本变化。
+          key: toolchain-${{ matrix.PLATFORM }}-${{ env.TL_HASH }}-${{ env.KERNEL_VER }}
+
+      - name: 准备运行环境
+        if: ${{ steps.toolchain-cache.outputs.cache-hit != 'true' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true' }}
+        uses: ./.github/actions/setup
+
+      - name: 准备基础配置
+        id: configure
+        if: ${{ steps.toolchain-cache.outputs.cache-hit != 'true' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true' }}
+        env:
+          PLATFORM: ${{ matrix.PLATFORM }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 基础配置 ====="
+          cd openwrt
+          # 注意：_cfg 是 config 分支检出目录，位于 openwrt 的上一级工作区
+          cp -p "../_cfg/config/$PLATFORM" .config
+          make defconfig
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 更新 Feeds
+        id: feeds
+        if: ${{ steps.toolchain-cache.outputs.cache-hit != 'true' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true' }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 更新 Feeds ====="
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          rm -rf feeds/luci/applications/luci-app-passwall
+          make defconfig
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 编译工具链
+        id: compile
+        if: ${{ steps.toolchain-cache.outputs.cache-hit != 'true' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true' }}
+        env:
+          FORCE_TOOLCHAIN: ${{ github.event.inputs.force_toolchain }}
+          CLEAN_TOOLCHAIN: ${{ github.event.inputs.clean_toolchain }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 编译工具链 ====="
+          echo "CPU $(nproc) 线程，使用 $JOBS 线程编译"
+          cd openwrt
+          if [ "${CLEAN_TOOLCHAIN:-false}" = "true" ]; then
+            echo "::notice::彻底清理 tools/toolchain 构建目录与 staging 安装产物后从零重编（保留 dl/.config/feeds）"
+            # 仅清工具链编译树与 staging，保留 dl/.config/feeds。
+            rm -rf build_dir/host* build_dir/toolchain-* staging_dir/host* staging_dir/tool*
+            echo "清理后磁盘："
+            df -hT . || true
+          elif [ "${FORCE_TOOLCHAIN:-false}" = "true" ]; then
+            echo "::notice::手动强制重编工具链（即使缓存命中也执行 make）"
+          fi
+          make tools/compile -j"$JOBS" || make tools/compile -j1 V=s
+          make toolchain/compile -j"$JOBS" || make toolchain/compile -j1 V=s
+          } 2>&1 | tee -a "$LOG"
+          echo "compile=success" >> "$GITHUB_ENV"
+
+      - name: 强制重写：删除同名旧工具链缓存
+        id: purge-toolchain-cache
+        # 同名 key 不可覆盖，先按完整 key 精确删除再由 save 回写。
+        if: ${{ success() && (github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true') }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          CACHE_KEY: toolchain-${{ matrix.PLATFORM }}-${{ env.TL_HASH }}-${{ env.KERNEL_VER }}
+        run: |
+          set -uo pipefail
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/caches"
+          AUTH=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_TOKEN")
+          echo "强制重写，清理远端同名工具链缓存：$CACHE_KEY"
+          resp=$(curl -fsSL -G "${AUTH[@]}" \
+            --data-urlencode "key=$CACHE_KEY" \
+            --data-urlencode "per_page=100" "$API") || {
+              echo "::warning::查询旧工具链缓存失败，将直接尝试保存；若同名 key 仍存在，保存会报错。"
+              exit 0
+            }
+          # list 的 key 可能为前缀过滤，这里按完整 key 精确匹配出 id，避免误删相邻 key。
+          ids=$(printf '%s' "$resp" | CACHE_KEY="$CACHE_KEY" python3 -c '
+          import sys, json, os
+          key = os.environ["CACHE_KEY"]
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              sys.exit(0)
+          for c in d.get("actions_caches", []):
+              if c.get("key") == key and c.get("id"):
+                  print(c["id"])
+          ')
+          if [ -z "${ids//[$'\t\r\n ']}" ]; then
+            echo "无同名旧缓存，无需删除。"
+            exit 0
+          fi
+          for id in $ids; do
+            echo "删除旧缓存 id=$id"
+            curl -fsSL -X DELETE "${AUTH[@]}" "$API/$id" \
+              || echo "::warning::删除缓存 $id 失败（可能权限不足或已被清理）"
+          done
+
+      - name: 保存工具链缓存
+        # 保存失败不阻断已成功的编译与派发。
+        if: ${{ success() && (steps.toolchain-cache.outputs.cache-hit != 'true' || github.event.inputs.force_toolchain == 'true' || github.event.inputs.clean_toolchain == 'true') }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: toolchain-${{ matrix.PLATFORM }}-${{ env.TL_HASH }}-${{ env.KERNEL_VER }}
+
+      - name: 设置变量并派发构建
+        id: dispatch
+        if: ${{ always() }}
+        env:
+          PLATFORM: ${{ matrix.PLATFORM }}
+          HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+          FORCE_TOOLCHAIN: ${{ github.event.inputs.force_toolchain }}
+          CLEAN_TOOLCHAIN: ${{ github.event.inputs.clean_toolchain }}
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          set -uo pipefail
+          DISPATCH_OK=false
+          # force/clean 联动变体 ccache 冷重建。
+          FC="false"
+          if [ "${FORCE_TOOLCHAIN:-false}" = "true" ] || [ "${CLEAN_TOOLCHAIN:-false}" = "true" ]; then FC="true"; fi
+          PAYLOAD="{\"ref\":\"master\",\"inputs\":{\"force_ccache\":\"$FC\"}}"
+          # 命中时 compile 步骤跳过，以 HIT 作为就绪依据。
+          if [ "$HIT" = "true" ] || [ "${compile:-}" = "success" ]; then
+            failed_wfs=()
+            for p in j l; do
+              wf="${p}${PLATFORM}"
+              if ! curl -fsSL --retry 3 --retry-delay 2 -X POST "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}.yml/dispatches" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                --data "$PAYLOAD"; then
+                echo "::warning::派发 ${wf} 失败"
+                failed_wfs+=("$wf")
+              fi
+            done
+            if [ "${#failed_wfs[@]}" -gt 0 ]; then
+              echo "STATUS=⚠️ ${PLATFORM} 工具链成功，派发失败，请检查：${failed_wfs[*]}" >> "$GITHUB_ENV"
+            else
+              DISPATCH_OK=true
+              if [ "$FC" = "true" ]; then
+                if [ "${CLEAN_TOOLCHAIN:-false}" = "true" ]; then
+                  echo "STATUS=🧹 ${PLATFORM} 工具链已彻底清理重编并刷新缓存；变体 ccache 冷重建，工具链命中复用" >> "$GITHUB_ENV"
+                else
+                  echo "STATUS=✅ ${PLATFORM} 工具链强制重编并刷新缓存；变体 ccache 冷重建，工具链命中复用" >> "$GITHUB_ENV"
+                fi
+              elif [ "${HIT:-}" = "true" ]; then
+                echo "STATUS=✅ ${PLATFORM} 工具链不变，开始编译" >> "$GITHUB_ENV"
+              else
+                echo "STATUS=✅ ${PLATFORM} 工具链成功，开始编译" >> "$GITHUB_ENV"
+              fi
+            fi
+          else
+            echo "STATUS=❌ ${PLATFORM} 工具链失败，请检查" >> "$GITHUB_ENV"
+          fi
+          echo "DISPATCH_OK=$DISPATCH_OK" >> "$GITHUB_OUTPUT"
+          # matrix 输出仅保留最后一腿，落盘 artifact 供 record 聚合。
+          echo "dispatch_ok=$DISPATCH_OK" > "result-${PLATFORM}.txt"
+
+      - name: 上传派发结果
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.PLATFORM }}
+          path: result-${{ matrix.PLATFORM }}.txt
+
+      - name: 提取报错步骤日志
+        id: extract
+        # 仅构建阶段失败时截取日志。
+        if: ${{ always() && (steps.source.outcome == 'failure' || steps.configure.outcome == 'failure' || steps.feeds.outcome == 'failure' || steps.compile.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          FIRENAME: toolchain-${{ matrix.PLATFORM }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/actions/setup/extract_build_error.py"
+          f="$GITHUB_WORKSPACE/error-step-toolchain-${PLATFORM}.txt"
+          if [ -s "$f" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "path=$f" >> "$GITHUB_OUTPUT"
+            {
+              echo "STATUS<<EOF_TC_STATUS"
+              printf '%s\n\n---\n📎 错误日志见附件\n' "$STATUS"
+              echo "EOF_TC_STATUS"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
+          file-path: ${{ steps.extract.outputs.path || '' }}
+
+  # 两平台均派发成功且 build 成功才记录哈希。
+  record:
+    needs: [check, build]
+    if: ${{ needs.check.outputs.verdict == 'build' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 下载各平台派发结果
+        uses: actions/download-artifact@v8
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: results
+
+      - name: 校验派发结果并落盘哈希
+        id: record
+        env:
+          COMMIT_HASH: ${{ needs.check.outputs.commitHash }}
+        run: |
+          set -euo pipefail
+          fail=0
+          shopt -s nullglob
+          files=(results/result-*.txt)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "未找到任何平台派发结果"
+            fail=1
+          fi
+          for f in "${files[@]}"; do
+            if ! grep -q '^dispatch_ok=true$' "$f"; then
+              echo "$f 未全部派发成功"
+              fail=1
+            fi
+          done
+          if [ "$fail" -eq 0 ]; then
+            printf '%s\n' "$COMMIT_HASH" > .commitHash
+            echo "record=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "record=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 保存哈希缓存
+        if: ${{ steps.record.outputs.record == 'true' }}
+        uses: actions/cache@v5
+        with:
+          path: .commitHash
+          key: HEAD-${{ needs.check.outputs.commitHash }}

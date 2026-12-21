@@ -1,0 +1,83 @@
+name: 测试
+
+on:
+  workflow_dispatch:
+  #schedule:
+  #  - cron: 00 13 * * *
+
+env:
+  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_BRANCH: master
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 签出（master：工作流与脚本）
+        uses: actions/checkout@v5
+
+      - name: 签出（config：基础 .config 片段）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+  
+      - name: 检查容量
+        run: |
+          echo "--------------------------硬盘信息--------------------------"
+          df -hT
+          echo "---------------------系统盘与 /mnt 归属---------------------"
+          df -hT / /mnt /mnt/openwrt 2>/dev/null || true
+          if findmnt /mnt >/dev/null 2>&1; then
+          echo "/mnt 为独立挂载："
+          findmnt /mnt -o SOURCE,FSTYPE,SIZE,TARGET
+          else
+          echo "/mnt 未单独挂载，属于根分区 /（与 / 共享容量）"
+          fi
+          echo "--------------------------块设备--------------------------"
+          lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || true
+
+
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386 || true
+          sudo apt-get update -qq
+          # shellcheck disable=SC2046
+          sudo apt-get install -y $(tr '\n' ' ' < _cfg/apt)
+
+      - name: 拉取源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+
+      - name: 更新 Feeds
+        run: |
+          set -euo pipefail
+          cp -p "_cfg/config/x64" openwrt/.config
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          rm -rf feeds/luci/applications/luci-app-passwall
+          make defconfig
+
+      - name: 编译
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make tools/install -j$(nproc)
+          make toolchain/install -j$(nproc)
+          make target/compile -j$(nproc)        # 建 staging_dir/target-*，含内核头文件
+          make package/feeds/packages/libidn2/compile V=s
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: 测试结束
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}

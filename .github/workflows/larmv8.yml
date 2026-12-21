@@ -1,0 +1,21 @@
+name: larmv8
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_ccache:
+        description: "强制跳过 ccache 恢复，冷编译成功后重建基线"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/main.yml
+    secrets: inherit
+    with:
+      FIRENAME: larmv8
+      REPO_URL: https://github.com/coolsnowwolf/lede
+      REPO_BRANCH: master
+      UPLOAD_RELEASE: true
+      FORCE_CCACHE: ${{ inputs.force_ccache }}

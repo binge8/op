@@ -1,0 +1,440 @@
+# 公用编译核心，由 jx64/lx64/jarmv8/larmv8 以 workflow_call 调用。
+name: main
+
+on:
+  workflow_call:
+    inputs:
+      FIRENAME:
+        required: true
+        type: string
+      REPO_URL:
+        required: true
+        type: string
+      REPO_BRANCH:
+        required: true
+        type: string
+      UPLOAD_RELEASE:
+        required: false
+        type: boolean
+        default: true
+      # true 时跳过 ccache 恢复并在编译成功后重建基线；不影响工具链缓存。
+      FORCE_CCACHE:
+        required: false
+        type: boolean
+        default: false
+
+env:
+  FIRENAME: ${{ inputs.FIRENAME }}
+  FIRENAME1: ${{ endsWith(inputs.FIRENAME, 'armv8') && 'armv8' || 'x64' }}
+  REPO_URL: ${{ inputs.REPO_URL }}
+  REPO_BRANCH: ${{ inputs.REPO_BRANCH }}
+  UPLOAD_RELEASE: ${{ inputs.UPLOAD_RELEASE }}
+  FORCE_CCACHE: ${{ inputs.FORCE_CCACHE }}
+  FORCE_UNSAFE_CONFIGURE: 1
+  # j=1600M、l=2500M；整数 MB 兼容旧版 ccache，env 优先级高于 ccache.conf。
+  CCACHE_MAXSIZE: ${{ startsWith(inputs.FIRENAME, 'j') && '1600M' || '2500M' }}
+
+concurrency:
+  group: firmware-${{ inputs.FIRENAME }}
+  cancel-in-progress: true
+
+jobs:
+  builds:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout（master：工作流与脚本）
+        uses: actions/checkout@v5
+
+      - name: Checkout（config：diy.sh 与 .config 片段）
+        uses: actions/checkout@v5
+        with:
+          ref: config
+          path: _cfg
+
+      - name: 准备运行环境
+        uses: ./.github/actions/setup
+
+      - name: 拉取源码、注入配置并计算缓存指纹
+        id: source
+        env:
+          ARCH: ${{ env.FIRENAME1 }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 拉取源码与指纹 ====="
+          git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+          mkdir -p openwrt/.diy
+          cp -r _cfg/diy.sh _cfg/config openwrt/.diy/
+
+          cd openwrt
+          case "$ARCH" in
+            x64) TARGET_DIR=x86 ;;
+            armv8) TARGET_DIR=armsr ;;
+            *) echo "::error::未知架构 $ARCH" >&2; exit 1 ;;
+          esac
+          PATCHVER=$(grep -E '^KERNEL_PATCHVER:=' "target/linux/$TARGET_DIR/Makefile" | cut -d= -f2)
+          SUFFIX=$(grep -E "^LINUX_VERSION-${PATCHVER}[[:space:]]*=" "include/kernel-${PATCHVER}" | cut -d= -f2 | tr -d '[:space:]')
+          {
+            echo "KERNEL_VER=${PATCHVER}${SUFFIX}"
+            echo "TL_HASH=$(git ls-files -z tools toolchain | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
+            echo "JOBS=$(( $(nproc) + 1 ))"
+          } >> "$GITHUB_ENV"
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 还原工具链缓存
+        id: toolchain-cache
+        # 只读复用，回写由 toolchain 流负责，避免四变体并发写同一 key。
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: toolchain-${{ env.FIRENAME1 }}-${{ env.TL_HASH }}-${{ env.KERNEL_VER }}
+
+      # 命中率编译后才可知，熔断作用于下次：上次 verdict=low 时本次跳过恢复，冷编译成功后重建基线。
+      - name: 还原 ccache 质量状态
+        id: ccache-state-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache-state
+          key: ccache-state-${{ env.FIRENAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-state-${{ env.FIRENAME }}-
+
+      - name: 读取 ccache 质量状态
+        id: ccache-mode
+        run: |
+          set -uo pipefail
+          f=".ccache-state/${FIRENAME}.env"
+          verdict=""; rate=""
+          if [ -f "$f" ]; then
+            echo "---- 上次 ccache 状态 ----"
+            cat "$f" || true
+            verdict=$(sed -n 's/^VERDICT=//p' "$f" | tail -1 | tr -dc 'A-Za-z0-9_-')
+            rate=$(sed -n 's/^RATE=//p' "$f" | tail -1 | tr -dc '0-9.')
+          else
+            echo "无历史 ccache 状态（首次或状态缓存已过期），按正常恢复处理。"
+          fi
+          skip="false"; reason=""
+          if [ "${FORCE_CCACHE:-false}" = "true" ]; then
+            skip="true"; reason="force"
+          elif [ "$verdict" = "low" ]; then
+            skip="true"; reason="low"
+          fi
+          {
+            echo "skip_restore=$skip"
+            echo "skip_reason=$reason"
+            echo "last_verdict=${verdict:-none}"
+            echo "last_rate=${rate:-}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$reason" = "force" ]; then
+            echo "::notice::已强制跳过 ccache 恢复（FORCE_CCACHE），冷编译成功后无条件重建基线。"
+          elif [ "$reason" = "low" ]; then
+            echo "::notice::上次 ccache 命中率 ${rate:-未知}% 低于 60%，本次跳过恢复，冷编译成功后重建基线。"
+          fi
+
+      - name: 还原 ccache 缓存
+        id: ccache-cache
+        # skip_restore=true 时跳过；是否保存由编译后 verdict 决定；唯一 key 配合前缀恢复。
+        if: ${{ steps.ccache-mode.outputs.skip_restore != 'true' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ env.FIRENAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # 按变体前缀匹配历次回写；末行兼容更早的固定 key（首次切换时接续，稳定后可删）。
+          restore-keys: |
+            ccache-${{ env.FIRENAME }}-
+            ${{ env.FIRENAME }}-ccache
+
+      - name: 自定义配置（feeds、diy、.config）
+        id: configure
+        env:
+          TOOLCHAIN_HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: feeds 与自定义配置 ====="
+          cd openwrt
+          if [ "$TOOLCHAIN_HIT" = "true" ]; then
+            # 去掉根 Makefile 对工具链 stamp 的依赖（复刻 cachewrtbuild）。
+            sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
+            sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
+          fi
+          . ./.diy/diy.sh
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 下载 dl
+        id: download
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          {
+          echo "===== STAGE: 下载 dl ====="
+          cd openwrt
+          make defconfig
+          make download -j"$JOBS"
+          # 只清 dl 顶层 0 字节文件；禁止递归删小文件，否则误删 go-mod-cache 导致 Go 包编译失败。
+          find dl -maxdepth 1 -type f -size 0 -delete || true
+          } 2>&1 | tee -a "$LOG"
+
+      - name: 记录 ccache 统计基线
+        continue-on-error: true
+        run: |
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" \
+            python3 "$GITHUB_WORKSPACE/.github/actions/setup/ccache_rate.py" baseline
+
+      - name: 编译固件
+        id: compile
+        run: |
+          set -euo pipefail
+          echo "CPU $(nproc) 线程，使用 $JOBS 线程编译"
+          cd openwrt
+          LOG="$GITHUB_WORKSPACE/build.log"
+          printf '\n===== STAGE: 编译固件 =====\n' >> "$LOG"
+          make -j"$JOBS" 2>&1 | tee -a "$LOG" || {
+            echo "::group::并行编译失败，串行 V=s 重试"
+            # 分隔标记：错误文件截取脚本据此只分析顺序清晰的串行重试段
+            printf '\n===== SERIAL_RETRY_BEGIN =====\n' >> "$LOG"
+            make -j1 V=s 2>&1 | tee -a "$LOG"
+            echo "::endgroup::"
+          }
+
+      - name: 缓存命中统计与命中率判定
+        id: ccache-stat
+        if: ${{ always() }}
+        env:
+          TOOLCHAIN_HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+          CCACHE_HIT: ${{ steps.ccache-cache.outputs.cache-hit }}
+          SKIPPED_RESTORE: ${{ steps.ccache-mode.outputs.skip_restore }}
+          # 样本不足按 unknown 处理且不保存，避免小样本误熔断。
+          CCACHE_MIN_CALLS: "100"
+          CCACHE_LOW_RATE: "60"
+        run: |
+          set -uo pipefail
+          echo "================ 缓存命中 ================"
+          echo "工具链缓存: ${TOOLCHAIN_HIT:-false}"
+          echo "ccache 缓存: ${CCACHE_HIT:-false}"
+
+          # ccache 命中率/容量统计；二进制位于 staging_dir，必须在下方清理前读取
+          CCACHE_BIN=""
+          if [ -x openwrt/staging_dir/host/bin/ccache ]; then
+            CCACHE_BIN="openwrt/staging_dir/host/bin/ccache"
+          elif command -v ccache >/dev/null 2>&1; then
+            CCACHE_BIN="$(command -v ccache)"
+          fi
+          if [ -n "$CCACHE_BIN" ] && [ -d openwrt/.ccache ]; then
+            echo "---- ccache 编译统计 ----"
+            CCACHE_DIR=openwrt/.ccache "$CCACHE_BIN" -s || echo "::warning::ccache 统计读取失败"
+          else
+            echo "ccache 目录或二进制不可用，跳过统计"
+          fi
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" \
+            python3 "$GITHUB_WORKSPACE/.github/actions/setup/ccache_rate.py" evaluate
+          echo "----------------------------------------"
+          df -hT
+          if [ "$FIRENAME1" = "armv8" ]; then
+            echo "OPENWRT_VER=R$(TZ=Asia/Shanghai date +%y.%m.%d)" >> "$GITHUB_ENV"
+          fi
+
+      - name: 保存或重建 ccache 缓存
+        # 仅 save=true 时保存：ok 滚动 / rebuild 重建；low、unknown 不保存。
+        if: ${{ steps.compile.outcome == 'success' && steps.ccache-stat.outputs.save == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ env.FIRENAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 写入 ccache 质量状态
+        if: ${{ steps.compile.outcome == 'success' }}
+        env:
+          VERDICT: ${{ steps.ccache-stat.outputs.verdict }}
+          RATE: ${{ steps.ccache-stat.outputs.rate }}
+          REASON: ${{ steps.ccache-stat.outputs.reason }}
+          SKIPPED: ${{ steps.ccache-mode.outputs.skip_restore }}
+        run: |
+          set -euo pipefail
+          v="${VERDICT:-unknown}"
+          case "$v" in ok|low|rebuild|unknown) ;; *) v=unknown ;; esac
+          # 跳过恢复即冷重建，脚本异常也兜底为 rebuild。
+          if [ "${SKIPPED:-false}" = "true" ]; then v=rebuild; fi
+          mkdir -p .ccache-state
+          f=".ccache-state/${FIRENAME}.env"
+          {
+            echo "VERDICT=$v"
+            echo "RATE=${RATE:-}"
+            echo "REASON=${REASON:-}"
+            echo "FIRENAME=${FIRENAME}"
+            echo "RUN_ID=${GITHUB_RUN_ID}"
+            echo "UPDATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$f"
+          echo "已写入 $f："
+          cat "$f"
+
+      - name: 保存 ccache 质量状态
+        if: ${{ steps.compile.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache-state
+          key: ccache-state-${{ env.FIRENAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: armv8 打包镜像
+        id: packit
+        if: ${{ steps.compile.outcome == 'success' && env.FIRENAME1 == 'armv8' }}
+        uses: unifreq/openwrt_packit@master
+        env:
+          OPENWRT_ARMVIRT: openwrt/bin/targets/*/*/*.tar.gz
+          KERNEL_REPO_URL: ophub/kernel
+          WHOAMI: Bin
+          DISTRIB_DESCRIPTION: OP
+
+      - name: 整理构建产物
+        id: organize
+        if: ${{ steps.compile.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          if [ "$FIRENAME1" = "x64" ]; then
+            rm -rf openwrt/bin/targets/*/*/packages
+            echo "PACKAGED_OUTPUTPATH=openwrt/bin/targets/*/*" >> "$GITHUB_ENV"
+          else
+            if [ "${PACKAGED_STATUS:-}" = "success" ]; then
+              cp openwrt/bin/targets/*/*/config.buildinfo "$PACKAGED_OUTPUTPATH"/
+            fi
+            mkdir -p _artifact
+            cp openwrt/bin/targets/armsr/armv8/config.buildinfo _artifact/ 2>/dev/null || echo "::warning::缺少 config.buildinfo"
+            cp openwrt/bin/targets/armsr/armv8/*-rootfs.tar.gz _artifact/ 2>/dev/null || echo "::warning::缺少 rootfs.tar.gz"
+          fi
+
+      - name: 上传 x64 构建产物
+        if: ${{ steps.compile.outcome == 'success' && env.FIRENAME1 == 'x64' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.PACKAGED_OUTPUTPATH }}
+
+      - name: 上传 armv8 构建产物
+        if: ${{ steps.compile.outcome == 'success' && env.FIRENAME1 == 'armv8' && hashFiles('_artifact/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: _artifact
+
+      - name: 发布 release
+        # armv8 必须打包成功才发布，避免缺镜像。
+        if: ${{ env.UPLOAD_RELEASE == 'true' && steps.organize.outcome == 'success' && (env.FIRENAME1 == 'x64' || steps.packit.outcome == 'success') }}
+        id: release-action
+        uses: ncipollo/release-action@v1.21.0
+        with:
+          name: ${{ env.DATE }} 🚀 ${{ env.FIRENAME2 }} | 自动编译
+          allowUpdates: true
+          removeArtifacts: true
+          tag: ${{ env.FIRENAME3 }}
+          commit: master
+          token: ${{ secrets.RELEASES_TOKEN }}
+          body: |
+            ${{ env.Info }}
+          artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
+
+      - name: 清理编译目录
+        # 后置到打包/上传/发布之后；不删 .ccache（缓存已保存）。
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          rm -rf openwrt/build_dir openwrt/staging_dir openwrt/package openwrt/tmp
+          echo "清理后磁盘："
+          df -hT
+
+      - name: 提取报错步骤日志
+        id: extract
+        # 仅构建阶段失败时截取，产物 error-step-<变体>.txt。
+        if: ${{ always() && (steps.source.outcome == 'failure' || steps.configure.outcome == 'failure' || steps.download.outcome == 'failure' || steps.compile.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          FIRENAME: ${{ env.FIRENAME }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/actions/setup/extract_build_error.py"
+          f="$GITHUB_WORKSPACE/error-step-${FIRENAME}.txt"
+          if [ -s "$f" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "path=$f" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 设置通知变量
+        if: ${{ always() }}
+        env:
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          CONFIGURE_OUTCOME: ${{ steps.configure.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          COMPILE_OUTCOME: ${{ steps.compile.outcome }}
+          PACKIT_OUTCOME: ${{ steps.packit.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release-action.outcome }}
+          EXTRACT_READY: ${{ steps.extract.outputs.ready }}
+        run: |
+          set -uo pipefail
+          if [ "$COMPILE_OUTCOME" = "success" ]; then
+            STATUS1="✅ | 编译成功"
+          elif [ "$COMPILE_OUTCOME" = "failure" ]; then
+            STATUS1="❌ | 编译失败"
+          elif [ "$SOURCE_OUTCOME" = "failure" ]; then
+            STATUS1="❌ | 源码拉取失败"
+          elif [ "$CONFIGURE_OUTCOME" = "failure" ]; then
+            STATUS1="❌ | feeds/配置失败"
+          elif [ "$DOWNLOAD_OUTCOME" = "failure" ]; then
+            STATUS1="❌ | 下载依赖失败"
+          else
+            STATUS1="➖ | 构建未完成"
+          fi
+
+          if [ "$FIRENAME1" != "armv8" ]; then
+            if [ "$COMPILE_OUTCOME" = "success" ]; then STATUS2="✅ | 无需打包"; else STATUS2="➖ | 未打包（编译未成功）"; fi
+          elif [ "$COMPILE_OUTCOME" != "success" ]; then
+            STATUS2="➖ | 未打包（编译未成功）"
+          elif [ "$PACKIT_OUTCOME" = "success" ] || [ "${PACKAGED_STATUS:-}" = "success" ]; then
+            STATUS2="✅ | 打包成功"
+          else
+            STATUS2="❌ | 打包失败"
+          fi
+
+          if [ "$COMPILE_OUTCOME" != "success" ]; then
+            STATUS3="➖ | 未发布（编译未成功）"
+          elif [ "$FIRENAME1" = "armv8" ] && [ "$PACKIT_OUTCOME" = "failure" ]; then
+            STATUS3="➖ | 未发布（打包失败）"
+          elif [ "$RELEASE_OUTCOME" = "success" ]; then
+            STATUS3="✅ | 上传成功"
+          elif [ "$UPLOAD_RELEASE" != "true" ]; then
+            STATUS3="➖ | 未开启上传"
+          else
+            STATUS3="❌ | 上传失败"
+          fi
+
+          ATTACH_HINT=""
+          if [ "$EXTRACT_READY" = "true" ]; then
+            ATTACH_HINT=$'\n---\n📎 错误日志见附件'
+          fi
+
+          {
+            echo "STATUS<<EOF_STATUS"
+            echo "$STATUS1"
+            echo "---"
+            echo "$STATUS2"
+            echo "---"
+            echo "$STATUS3"
+            if [ -n "$ATTACH_HINT" ]; then printf '%s\n' "$ATTACH_HINT"; fi
+            echo "EOF_STATUS"
+          } >> "$GITHUB_ENV"
+
+      - name: 推送通知
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          title: ${{ env.FIRENAME2 }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
+          file-path: ${{ steps.extract.outputs.path || '' }}
